@@ -31,21 +31,12 @@ import { extractH2Headings } from "./_lib/h2-parser.mjs";
 
 const REPO_ROOT = path.resolve(fileURLToPath(import.meta.url), "..", "..", "..");
 
-function usage(msg) {
-  if (msg) console.error(`error: ${msg}`);
-  console.error(
-    "usage: node tools/scripts/check-h2-order.mjs <project> [artifact-filename]\n" +
-      "       node tools/scripts/check-h2-order.mjs <path-to-artifact.md>",
-  );
-  process.exit(2);
-}
-
-function resolveArtifact(arg1, arg2) {
-  if (!arg1) usage("missing argument");
+function resolveArtifact(arg1, arg2, root = REPO_ROOT) {
+  if (!arg1) throw new Error("missing argument");
 
   // Form 2: explicit path
-  if (arg1.includes("/") || arg1.endsWith(".md")) {
-    const filePath = path.isAbsolute(arg1) ? arg1 : path.join(REPO_ROOT, arg1);
+  if (arg1.includes("/") || arg1.includes("\\") || arg1.endsWith(".md")) {
+    const filePath = path.isAbsolute(arg1) ? arg1 : path.join(root, arg1);
     const filename = path.basename(filePath);
     return { filePath, filename };
   }
@@ -53,57 +44,91 @@ function resolveArtifact(arg1, arg2) {
   // Form 1: project [artifact-filename]
   const project = arg1;
   const filename = arg2 || "01-requirements.md";
-  const filePath = path.join(REPO_ROOT, "agent-output", project, filename);
+  const filePath = path.join(root, "agent-output", project, filename);
   return { filePath, filename };
 }
 
-function main() {
-  const [, , arg1, arg2] = process.argv;
-  const { filePath, filename } = resolveArtifact(arg1, arg2);
+export function checkH2Order({ project = null, artifact = null, filePath: explicitPath = null, root = REPO_ROOT } = {}) {
+  const workspaceRoot = path.resolve(root);
+  const { filePath, filename } = explicitPath
+    ? { filePath: path.resolve(workspaceRoot, explicitPath), filename: path.basename(explicitPath) }
+    : resolveArtifact(project, artifact, workspaceRoot);
 
   const expected = ARTIFACT_HEADINGS[filename];
   if (!expected) {
-    console.error(
-      `error: no canonical H2 registry entry for "${filename}". Known artifacts: ${Object.keys(ARTIFACT_HEADINGS)
+    return {
+      status: "ERROR",
+      exitCode: 2,
+      error: `no canonical H2 registry entry for "${filename}". Known artifacts: ${Object.keys(ARTIFACT_HEADINGS)
         .sort()
         .join(", ")}`,
-    );
-    process.exit(2);
+    };
   }
 
   if (!fs.existsSync(filePath)) {
-    console.error(`error: artifact not found at ${filePath}`);
-    process.exit(2);
+    return { status: "ERROR", exitCode: 2, error: `artifact not found at ${filePath}` };
   }
 
   const text = fs.readFileSync(filePath, "utf8");
   const got = extractH2Headings(text).map((h) => `## ${h}`);
+  const relativeArtifact = path.relative(workspaceRoot, filePath).split(path.sep).join("/");
 
-  // Required prefix match. Anything trailing is permitted.
   for (let i = 0; i < expected.length; i++) {
     if (got[i] !== expected[i]) {
-      console.error(
-        JSON.stringify(
-          {
-            status: "MISMATCH",
-            artifact: path.relative(REPO_ROOT, filePath),
-            missingAt: i,
-            expected: expected[i] ?? null,
-            got: got[i] ?? null,
-            fullExpected: expected,
-            fullGot: got,
-          },
-          null,
-          2,
-        ),
-      );
-      process.exit(1);
+      return {
+        status: "MISMATCH",
+        exitCode: 1,
+        artifact: relativeArtifact,
+        missingAt: i,
+        expected: expected[i] ?? null,
+        got: got[i] ?? null,
+        fullExpected: expected,
+        fullGot: got,
+      };
     }
   }
 
-  console.log(
-    `OK: ${path.relative(REPO_ROOT, filePath)} H2 order matches template (${expected.length} required, ${got.length} total)`,
-  );
+  return {
+    status: "OK",
+    exitCode: 0,
+    artifact: relativeArtifact,
+    requiredCount: expected.length,
+    totalCount: got.length,
+  };
 }
 
-main();
+function main(argv = process.argv.slice(2)) {
+  let root = REPO_ROOT;
+  const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root") root = path.resolve(argv[++i]);
+    else positionals.push(argv[i]);
+  }
+  const [arg1, arg2] = positionals;
+  if (!arg1) {
+    console.error(
+      "error: missing argument\n" +
+        "usage: node tools/scripts/check-h2-order.mjs [--root <dir>] <project> [artifact-filename]\n" +
+        "       node tools/scripts/check-h2-order.mjs [--root <dir>] <path-to-artifact.md>",
+    );
+    return 2;
+  }
+  const result = checkH2Order({ project: arg1, artifact: arg2, root });
+  if (result.status === "ERROR") {
+    console.error(`error: ${result.error}`);
+    return result.exitCode;
+  }
+  if (result.status === "MISMATCH") {
+    const { exitCode: _exitCode, ...payload } = result;
+    console.error(JSON.stringify(payload, null, 2));
+    return 1;
+  }
+  console.log(
+    `OK: ${result.artifact} H2 order matches template (${result.requiredCount} required, ${result.totalCount} total)`,
+  );
+  return 0;
+}
+
+if (!globalThis.__APEX_MCP_BUNDLED__ && process.argv[1] && path.basename(process.argv[1]) === "check-h2-order.mjs" && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(main());
+}

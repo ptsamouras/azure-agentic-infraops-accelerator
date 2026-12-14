@@ -4,7 +4,7 @@
  *
  * Scans `agent-output/<project>/06-policy-precheck.json` files and
  * enforces the contract in
- * `.github/skills/iac-common/references/policy-precheck-contract.md`.
+ * `.github/skills/apex-iac-common/references/policy-precheck-contract.md`.
  *
  * Errors are emitted when the file contains a contract contradiction
  * that would mislead a deploy agent. Warnings are emitted when the
@@ -20,10 +20,10 @@
  *   what_if_summary.policy_violations_in_what_if: 0
  *   residual_drift_accepted_route.present: false
  *
- * — a precheck that reads BLOCKED but has nothing to block on. Under
- * the v2 contract this MUST be either PROCEED+CLEAN, PROCEED+INFORMATIONAL,
- * or BLOCK+INFORMATIONAL (envelope stale). Any other combination is a
- * contradiction.
+ * Under the current body contract, BLOCKING drift independently requires
+ * BLOCK+BLOCKED, even without listed violations. Unknown or malformed
+ * evidence requires BLOCK+FAILED; otherwise the ordered drift/envelope
+ * rules determine both the gate and status.
  *
  * Usage:
  *   node tools/scripts/validate-policy-precheck.mjs [--strict]
@@ -37,185 +37,322 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Reporter } from "./_lib/reporter.mjs";
+import { parseArgs } from "node:util";
+import { readPreviewEvidence } from "./summarize-deployment-preview.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, "..", "..");
+const REPO_ROOT = path.resolve(process.env.APEX_ROOT || process.cwd());
 
-const args = process.argv.slice(2);
-const strict = args.includes("--strict");
+export function validatePolicyPrechecks({
+  root = REPO_ROOT,
+  patterns = [],
+  strict = false,
+  previewPath = null,
+  expectedIdsPath = null,
+  ignoredEvidencePath = null,
+  tool = "bicep",
+} = {}) {
+  const workspaceRoot = path.resolve(root);
+  const errors = [];
+  const warnings = [];
+  const passed = [];
+  let preview = null;
 
-const r = new Reporter("Policy Precheck Output Validator");
-r.header();
-
-const agentOutputDir = path.join(REPO_ROOT, "agent-output");
-if (!fs.existsSync(agentOutputDir)) {
-  console.log("  ℹ️  No agent-output/ directory — nothing to validate.\n");
-  process.exit(0);
-}
-
-const projectDirs = fs
-  .readdirSync(agentOutputDir, { withFileTypes: true })
-  .filter((entry) => entry.isDirectory())
-  .map((entry) => entry.name);
-
-const precheckFiles = projectDirs
-  .map((name) => path.join(agentOutputDir, name, "06-policy-precheck.json"))
-  .filter((file) => fs.existsSync(file));
-
-if (precheckFiles.length === 0) {
-  console.log("  ℹ️  No 06-policy-precheck.json files found.\n");
-  process.exit(0);
-}
-
-for (const file of precheckFiles) {
-  const relPath = path.relative(REPO_ROOT, file);
-  r.tick();
-
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch (e) {
-    r.error(relPath, `Invalid JSON: ${e.message}`);
-    continue;
+  if (ignoredEvidencePath && !previewPath) {
+    errors.push({ file: "(args)", message: "ignoredEvidencePath requires previewPath" });
+    return { ok: false, files: [], passed, errors, warnings, errorCount: errors.length, warningCount: warnings.length };
+  }
+  if (previewPath) {
+    try {
+      if (!expectedIdsPath) throw new Error("previewPath requires expectedIdsPath from approved expanded bindings");
+      preview = readPreviewEvidence(previewPath, tool, expectedIdsPath, ignoredEvidencePath ?? undefined);
+    } catch (error) {
+      errors.push({ file: String(previewPath), message: `Invalid preview evidence: ${error.message}` });
+      return { ok: false, files: [], passed, errors, warnings, errorCount: errors.length, warningCount: warnings.length };
+    }
   }
 
-  const status = data.status;
-  const deployGate = data.deploy_gate;
-  const schemaVersion = data.schema_version || "policy-precheck-v1";
-  const blockers = Array.isArray(data.policies_that_will_block_deploy) ? data.policies_that_will_block_deploy : [];
-  const whatIfViolations = data.what_if_summary?.policy_violations_in_what_if ?? 0;
-  const envelopeStatus = data.attestation?.envelope_status;
-  const hasBlocker = blockers.length > 0 || whatIfViolations > 0;
-  const driftSeverity = data.drift_signal?.severity;
-  const driftAccepted = data.drift_signal?.accepted_by_residual_drift_policy === true;
-
-  // ── Mandatory fields ──────────────────────────────────────────
-  if (!status) {
-    r.error(relPath, "Missing required field: status");
-    continue;
+  const agentOutputDir = path.join(workspaceRoot, "agent-output");
+  const explicit = Array.isArray(patterns) && patterns.length > 0;
+  if (!explicit && !fs.existsSync(agentOutputDir)) {
+    return { ok: true, files: [], passed, errors, warnings, errorCount: 0, warningCount: 0 };
   }
 
-  // ── v2 schema enforcement ─────────────────────────────────────
-  if (schemaVersion === "policy-precheck-v2") {
-    if (!deployGate) {
-      r.error(relPath, "schema v2 requires deploy_gate (PROCEED|BLOCK)");
+  const precheckFiles = explicit
+    ? [
+        ...new Set(
+          patterns.flatMap((pattern) =>
+            fs.globSync(pattern, { cwd: workspaceRoot }).map((m) => path.resolve(workspaceRoot, m)),
+          ),
+        ),
+      ]
+    : fs
+        .readdirSync(agentOutputDir, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .flatMap((entry) => [
+          path.join(agentOutputDir, entry.name, "06-policy-precheck.json"),
+          path.join(agentOutputDir, entry.name, "contracts", "06-policy-precheck.json"),
+        ])
+        .filter((file) => fs.existsSync(file));
+
+  if (precheckFiles.length === 0) {
+    if (explicit) {
+      errors.push({ file: patterns.join(", "), message: "Explicit target matched no files" });
+    }
+    return {
+      ok: errors.length === 0,
+      files: [],
+      passed,
+      errors,
+      warnings,
+      errorCount: errors.length,
+      warningCount: warnings.length,
+    };
+  }
+
+  for (const file of precheckFiles) {
+    const relPath = path.relative(workspaceRoot, file).split(path.sep).join("/");
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(file, "utf-8"));
+    } catch (e) {
+      errors.push({ file: relPath, message: `Invalid JSON: ${e.message}` });
       continue;
     }
-    if (!["PROCEED", "BLOCK"].includes(deployGate)) {
-      r.error(relPath, `deploy_gate must be PROCEED or BLOCK, got: ${deployGate}`);
-      continue;
-    }
-    if (!["CLEAN", "INFORMATIONAL", "BLOCKED", "FAILED"].includes(status)) {
-      r.error(relPath, `status must be CLEAN|INFORMATIONAL|BLOCKED|FAILED, got: ${status}`);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      errors.push({ file: relPath, message: "Policy precheck must be a JSON object" });
       continue;
     }
 
-    // Deterministic derivation (per policy-precheck-contract.md):
-    //   1. failure → BLOCK + FAILED
-    //   2. real blocker → BLOCK + BLOCKED
-    //   3. STALE envelope → BLOCK + INFORMATIONAL
-    //   4. informational drift, accepted → PROCEED + CLEAN
-    //   5. informational drift, not accepted → PROCEED + INFORMATIONAL
-    //   6. otherwise → PROCEED + CLEAN
-    const isStale = envelopeStatus === "STALE";
-    const expectedBlock = status === "FAILED" || hasBlocker || isStale;
-    const expectedProceed = !expectedBlock;
-
-    if (expectedBlock && deployGate !== "BLOCK") {
-      r.error(
-        relPath,
-        `deploy_gate=${deployGate} contradicts status=${status} ` +
-          `(blockers=${blockers.length}, whatIfViolations=${whatIfViolations}, ` +
-          `envelopeStatus=${envelopeStatus}); expected BLOCK`,
-      );
+    const status = data.status;
+    const deployGate = data.deploy_gate;
+    const schemaVersion = data.schema_version === undefined ? "policy-precheck-v1" : data.schema_version;
+    if (!["policy-precheck-v1", "policy-precheck-v2"].includes(schemaVersion)) {
+      errors.push({ file: relPath, message: `Unsupported schema_version: ${JSON.stringify(schemaVersion)}` });
       continue;
     }
-    if (expectedProceed && deployGate !== "PROCEED") {
-      r.error(
-        relPath,
-        `deploy_gate=${deployGate} contradicts derivation rules ` +
-          `(no blockers, no what-if violations, envelope FRESH); expected PROCEED`,
-      );
+    const blockers = Array.isArray(data.policies_that_will_block_deploy) ? data.policies_that_will_block_deploy : [];
+    const reportedViolations = data.what_if_summary?.policy_violations_in_what_if;
+    const whatIfViolations = schemaVersion === "policy-precheck-v2" ? reportedViolations : (reportedViolations ?? 0);
+    const envelopeStatus = data.attestation?.envelope_status;
+    const driftSeverity = data.drift_signal?.severity;
+    const hasBlocker =
+      blockers.length > 0 ||
+      whatIfViolations > 0 ||
+      (schemaVersion === "policy-precheck-v2" && driftSeverity === "BLOCKING");
+    const driftAccepted = data.drift_signal?.accepted_by_residual_drift_policy === true;
+
+    if (!status) {
+      errors.push({ file: relPath, message: "Missing required field: status" });
       continue;
     }
 
-    // Status ↔ deploy_gate consistency
-    if (status === "BLOCKED" && deployGate !== "BLOCK") {
-      r.error(relPath, "status=BLOCKED requires deploy_gate=BLOCK");
+    if (schemaVersion === "policy-precheck-v2") {
+      let inconsistent = false;
+      for (const [countKey, listKey] of [
+        ["missing_from_constraints_count", "live_policies_missing_from_constraints"],
+        ["newer_than_envelope_count", "live_policies_newer_than_envelope"],
+      ]) {
+        const count = data.drift_signal?.[countKey];
+        if (
+          !(status === "FAILED" && deployGate === "BLOCK") &&
+          (!Number.isSafeInteger(count) || count < 0 || !Array.isArray(data[listKey]) || data[listKey].length !== count)
+        ) {
+          errors.push({ file: relPath, message: `${countKey} must match the retained ${listKey} records` });
+          inconsistent = true;
+        }
+      }
+      if (preview) {
+        if (!preview.coverage.verified && deployGate === "PROCEED") {
+          errors.push({ file: relPath, message: "Preview resource identities do not match approved expanded bindings" });
+          inconsistent = true;
+        }
+        if (preview.counts.destroys || preview.counts.replaces || preview.diagnostics.length) {
+          warnings.push({
+            file: relPath,
+            message: "Preview requires separate review; policy clearance does not approve changes or dismiss diagnostics",
+          });
+        }
+        for (const key of ["creates", "updates", "destroys", "replaces"]) {
+          if (data.what_if_summary?.[key] !== preview.counts[key]) {
+            errors.push({ file: relPath, message: `${key} does not match structured preview evidence` });
+            inconsistent = true;
+          }
+        }
+        if (preview.verdict === "BLOCKED" && deployGate !== "BLOCK") {
+          errors.push({ file: relPath, message: "Structured preview contains blocking diagnostics" });
+          inconsistent = true;
+        }
+        if ((preview.counts.unknown || preview.potentialChanges.length) && deployGate === "PROCEED") {
+          errors.push({
+            file: relPath,
+            message: "Unknown or incomplete preview expansion cannot establish a PROCEED gate",
+          });
+          inconsistent = true;
+        }
+        if (reportedViolations !== preview.policy_violations) {
+          errors.push({ file: relPath, message: "Policy violation count does not match structured preview diagnostics" });
+          inconsistent = true;
+        }
+      }
+      if (inconsistent) continue;
+      if (!deployGate) {
+        errors.push({ file: relPath, message: "schema v2 requires deploy_gate (PROCEED|BLOCK)" });
+        continue;
+      }
+      if (!["PROCEED", "BLOCK"].includes(deployGate)) {
+        errors.push({ file: relPath, message: `deploy_gate must be PROCEED or BLOCK, got: ${deployGate}` });
+        continue;
+      }
+      if (!["CLEAN", "INFORMATIONAL", "BLOCKED", "FAILED"].includes(status)) {
+        errors.push({ file: relPath, message: `status must be CLEAN|INFORMATIONAL|BLOCKED|FAILED, got: ${status}` });
+        continue;
+      }
+      const isStale = envelopeStatus === "STALE";
+      const invalidEnvelope = !["FRESH", "STALE"].includes(envelopeStatus);
+      const invalidEvidence =
+        invalidEnvelope ||
+        !["NONE", "INFORMATIONAL", "BLOCKING"].includes(driftSeverity) ||
+        !Array.isArray(data.policies_that_will_block_deploy) ||
+        !Number.isSafeInteger(whatIfViolations) ||
+        whatIfViolations < 0 ||
+        (data.drift_signal?.accepted_by_residual_drift_policy !== undefined &&
+          typeof data.drift_signal.accepted_by_residual_drift_policy !== "boolean");
+      if (invalidEnvelope && (status !== "FAILED" || deployGate !== "BLOCK")) {
+        errors.push({
+          file: relPath,
+          message: "Missing or invalid envelope evidence requires status=FAILED and deploy_gate=BLOCK",
+        });
+        continue;
+      }
+      const expectedStatus =
+        status === "FAILED" || invalidEvidence
+          ? "FAILED"
+          : hasBlocker
+            ? "BLOCKED"
+            : isStale || (driftSeverity === "INFORMATIONAL" && !driftAccepted)
+              ? "INFORMATIONAL"
+              : "CLEAN";
+      const expectedGate = ["FAILED", "BLOCKED"].includes(expectedStatus) || isStale ? "BLOCK" : "PROCEED";
+      if (deployGate !== expectedGate || status !== expectedStatus) {
+        errors.push({
+          file: relPath,
+          message:
+            `deploy_gate=${deployGate}, status=${status} contradicts derivation rules ` +
+            `(invalidEvidence=${invalidEvidence}, driftSeverity=${driftSeverity}, ` +
+            `blockers=${blockers.length}, whatIfViolations=${whatIfViolations}, envelopeStatus=${envelopeStatus}); ` +
+            `expected deploy_gate=${expectedGate}, status=${expectedStatus}`,
+        });
+        continue;
+      }
+      passed.push({ file: relPath, schema_version: schemaVersion, deploy_gate: deployGate, status });
       continue;
     }
-    if (status === "FAILED" && deployGate !== "BLOCK") {
-      r.error(relPath, "status=FAILED requires deploy_gate=BLOCK");
-      continue;
-    }
-    if (status === "CLEAN" && deployGate !== "PROCEED") {
-      r.error(relPath, "status=CLEAN requires deploy_gate=PROCEED");
-      continue;
-    }
+
     if (status === "BLOCKED" && !hasBlocker) {
-      r.error(
-        relPath,
-        "status=BLOCKED but policies_that_will_block_deploy=[] AND policy_violations_in_what_if=0 (contradiction)",
-      );
+      errors.push({
+        file: relPath,
+        message: "status=BLOCKED but no blocking policies and no what-if violations (the contract contradiction)",
+      });
       continue;
     }
-
-    // drift_signal sanity
-    if (driftSeverity && !["NONE", "INFORMATIONAL", "BLOCKING"].includes(driftSeverity)) {
-      r.error(relPath, `drift_signal.severity invalid: ${driftSeverity}`);
+    if ((status === "CLEAN" || deployGate === "PROCEED") && hasBlocker) {
+      errors.push({
+        file: relPath,
+        message: "legacy result says CLEAN/PROCEED but blocking policies or what-if violations are listed",
+      });
       continue;
     }
-    if (driftSeverity === "BLOCKING" && !hasBlocker) {
-      r.error(
-        relPath,
-        "drift_signal.severity=BLOCKING requires policies_that_will_block_deploy[] or what-if violations",
-      );
+    if (status === "DRIFT") {
+      warnings.push({
+        file: relPath,
+        message:
+          "legacy status=DRIFT (schema v1). Regenerate against policy-precheck-v2 so deploy_gate is set deterministically.",
+      });
       continue;
     }
-    if (driftAccepted && status === "INFORMATIONAL") {
-      r.warn(relPath, "drift_signal.accepted_by_residual_drift_policy=true but status=INFORMATIONAL; expected CLEAN");
+    if (!["CLEAN", "DRIFT", "BLOCKED", "FAILED"].includes(status)) {
+      errors.push({ file: relPath, message: `legacy status must be CLEAN|DRIFT|BLOCKED|FAILED, got: ${status}` });
+      continue;
     }
-
-    r.ok(relPath, `v2 OK (deploy_gate=${deployGate}, status=${status})`);
-    continue;
+    passed.push({ file: relPath, schema_version: schemaVersion, deploy_gate: deployGate ?? null, status });
   }
 
-  // ── Legacy v1 (status=DRIFT) ──────────────────────────────────
-  // The exact contradiction that stalled nordic-foods on 2026-05-13.
-  if (status === "BLOCKED" && !hasBlocker) {
-    r.error(relPath, "status=BLOCKED but no blocking policies and no what-if violations (the contract contradiction)");
-    continue;
-  }
-  if (status === "DRIFT") {
-    r.warn(
-      relPath,
-      "legacy status=DRIFT (schema v1). Regenerate against policy-precheck-v2 so deploy_gate is set deterministically.",
+  return {
+    ok: errors.length === 0 && (!strict || warnings.length === 0),
+    files: precheckFiles.map((f) => path.relative(workspaceRoot, f).split(path.sep).join("/")),
+    passed,
+    errors,
+    warnings,
+    errorCount: errors.length,
+    warningCount: warnings.length,
+  };
+}
+
+function runCli() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      strict: { type: "boolean" },
+      preview: { type: "string" },
+      "expected-ids": { type: "string" },
+      "ignored-evidence": { type: "string" },
+      tool: { type: "string", default: "bicep" },
+      help: { type: "boolean" },
+    },
+  });
+  const strict = values.strict;
+  if (values.help) {
+    console.log(
+      "Usage: validate-policy-precheck.mjs [path-or-glob] [--strict] [--preview raw.json --expected-ids ids.json --tool bicep|terraform [--ignored-evidence bound.json]]",
     );
-    continue;
+    process.exit(0);
   }
-  if (!["CLEAN", "DRIFT", "BLOCKED", "FAILED"].includes(status)) {
-    r.error(relPath, `legacy status must be CLEAN|DRIFT|BLOCKED|FAILED, got: ${status}`);
-    continue;
+  const r = new Reporter("Policy Precheck Output Validator");
+  r.header();
+  const res = validatePolicyPrechecks({
+    root: REPO_ROOT,
+    patterns: positionals,
+    strict,
+    previewPath: values.preview ?? null,
+    expectedIdsPath: values["expected-ids"] ?? null,
+    ignoredEvidencePath: values["ignored-evidence"] ?? null,
+    tool: values.tool ?? "bicep",
+  });
+  for (const p of res.passed) {
+    r.tick();
+    r.ok(p.file, `${p.schema_version} OK (deploy_gate=${p.deploy_gate}, status=${p.status})`);
   }
-
-  r.ok(relPath, `legacy v1 OK (status=${status})`);
+  for (const w of res.warnings) {
+    r.tick();
+    r.warn(w.file, w.message);
+  }
+  for (const e of res.errors) {
+    r.tick();
+    r.error(e.file, e.message);
+  }
+  console.log(
+    `\n──────────────────────────────────────────────────\n` +
+      `Checked: ${r.checked} | Errors: ${r.errors} | Warnings: ${r.warnings}\n`,
+  );
+  if (r.errors > 0) {
+    console.error("❌ Policy precheck contract violations detected.");
+    process.exit(1);
+  }
+  if (strict && r.warnings > 0) {
+    console.error("❌ --strict: warnings present.");
+    process.exit(1);
+  }
+  console.log("✅ Policy precheck outputs satisfy the contract.\n");
+  process.exit(0);
 }
 
-console.log(
-  `\n──────────────────────────────────────────────────\n` +
-    `Checked: ${r.checked} | Errors: ${r.errors} | Warnings: ${r.warnings}\n`,
-);
-
-if (r.errors > 0) {
-  console.error("❌ Policy precheck contract violations detected.");
-  process.exit(1);
+if (
+  !globalThis.__APEX_MCP_BUNDLED__ &&
+  process.argv[1] &&
+  path.basename(process.argv[1]) === "validate-policy-precheck.mjs" &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  runCli();
 }
-
-if (strict && r.warnings > 0) {
-  console.error("❌ --strict: warnings present.");
-  process.exit(1);
-}
-
-console.log("✅ Policy precheck outputs satisfy the contract.\n");
-process.exit(0);
