@@ -4,6 +4,7 @@ from __future__ import annotations
 
 # Workspace root: resolved relative to repo structure (tools/apex-recall/src/apex_recall/config.py)
 # At runtime, prefer APEX_ROOT env var or cwd-based detection.
+import hashlib
 import os
 from pathlib import Path
 
@@ -25,11 +26,27 @@ def find_workspace_root() -> Path:
     return cwd
 
 
+def find_plugin_assets_root(workspace_root: Path | None = None) -> Path:
+    """Resolve immutable APEX plugin assets (scripts, schemas, workflow-graph, baseline).
+
+    Prefers APEX_PLUGIN_ROOT when running from an installed Agent Plugin so brownfield
+    workspaces need zero APEX repository files; falls back to workspace_root for in-repo runs.
+    """
+    plugin_root = os.environ.get("APEX_PLUGIN_ROOT", "").strip()
+    if plugin_root:
+        return Path(plugin_root).resolve()
+    return (workspace_root or find_workspace_root()).resolve()
+
+
 def get_agent_output_dir(workspace_root: Path | None = None) -> Path:
     root = workspace_root or find_workspace_root()
     return root / DEFAULT_AGENT_OUTPUT_DIR
 
 
 def get_db_path(workspace_root: Path | None = None) -> Path:
-    root = workspace_root or find_workspace_root()
+    root = (workspace_root or find_workspace_root()).resolve()
+    plugin_data = (os.environ.get("APEX_PLUGIN_DATA") or os.environ.get("PLUGIN_DATA") or "").strip()
+    if plugin_data:
+        worktree_hash = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+        return Path(plugin_data).resolve() / "recall" / f"{worktree_hash}.db"
     return root / DEFAULT_DB_PATH

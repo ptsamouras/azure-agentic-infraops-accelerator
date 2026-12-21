@@ -30,10 +30,12 @@
  */
 
 import fs from "node:fs";
+import { isDirectCliInvocation } from "./_lib/cli-entry.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { globSync } from "node:fs";
 import { readJson, writeJson } from "./_lib/json.mjs";
+import { resolveContractPath } from "./_lib/project-paths.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -78,7 +80,7 @@ function toNotInList(value) {
   return null;
 }
 
-function deriveProjection(governance) {
+export function deriveProjection(governance) {
   const allowed = {};
   const denied = {};
   let touched = 0;
@@ -120,16 +122,17 @@ function snapshotsEqual(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function processProject(project) {
-  const governancePath = path.join(ROOT, "agent-output", project, "04-governance-constraints.json");
-  const manifestPath = path.join(ROOT, "agent-output", project, "sku-manifest.json");
+export function processProject(project, { root = ROOT, quiet = false } = {}) {
+  const projDir = path.join(root, "agent-output", project);
+  const governancePath = resolveContractPath(projDir, "04-governance-constraints.json");
+  const manifestPath = resolveContractPath(projDir, "sku-manifest.json");
 
   if (!fs.existsSync(governancePath)) {
-    console.log(`  ℹ️  ${project}: no 04-governance-constraints.json — nothing to derive`);
+    if (!quiet) console.log(`  ℹ️  ${project}: no 04-governance-constraints.json — nothing to derive`);
     return 0;
   }
   if (!fs.existsSync(manifestPath)) {
-    console.log(`  ℹ️  ${project}: no sku-manifest.json — cannot patch projection`);
+    if (!quiet) console.log(`  ℹ️  ${project}: no sku-manifest.json — cannot patch projection`);
     return 0;
   }
 
@@ -141,15 +144,15 @@ function processProject(project) {
     if (manifest.sku_allowlist_snapshot) {
       delete manifest.sku_allowlist_snapshot;
       writeJson(manifestPath, manifest);
-      console.log(`  ✓ ${project}: cleared sku_allowlist_snapshot (no SKU-restriction policies found)`);
+      if (!quiet) console.log(`  ✓ ${project}: cleared sku_allowlist_snapshot (no SKU-restriction policies found)`);
       return 1;
     }
-    console.log(`  ℹ️  ${project}: no SKU-restriction policies — snapshot omitted`);
+    if (!quiet) console.log(`  ℹ️  ${project}: no SKU-restriction policies — snapshot omitted`);
     return 0;
   }
 
   if (manifest.sku_allowlist_snapshot && snapshotsEqual(manifest.sku_allowlist_snapshot, projection)) {
-    console.log(`  ℹ️  ${project}: sku_allowlist_snapshot already up-to-date`);
+    if (!quiet) console.log(`  ℹ️  ${project}: sku_allowlist_snapshot already up-to-date`);
     return 0;
   }
 
@@ -158,71 +161,99 @@ function processProject(project) {
   writeJson(manifestPath, manifest);
   const allowedCount = Object.keys(projection.allowed_skus ?? {}).length;
   const deniedCount = Object.keys(projection.denied_skus ?? {}).length;
-  console.log(
-    `  ✓ ${project}: wrote sku_allowlist_snapshot (allowed services: ${allowedCount}, denied services: ${deniedCount})`,
-  );
+  if (!quiet) {
+    console.log(
+      `  ✓ ${project}: wrote sku_allowlist_snapshot (allowed services: ${allowedCount}, denied services: ${deniedCount})`,
+    );
+  }
   return 1;
 }
 
-function main() {
-  const args = process.argv.slice(2);
+export function runDeriveSkuAllowlist({ project = null, all = false, checkOnly = false, root = ROOT, quiet = false } = {}) {
+  let projects;
+  if (all) {
+    projects = [
+      ...new Set(
+        [
+          ...globSync("agent-output/*/04-governance-constraints.json", { cwd: root, nodir: true }),
+          ...globSync("agent-output/*/contracts/04-governance-constraints.json", { cwd: root, nodir: true }),
+        ].map((p) => p.split(/[\\/]/)[1]),
+      ),
+    ];
+  } else if (project) {
+    projects = [project];
+  } else {
+    throw new Error("Usage: node tools/scripts/derive-sku-allowlist.mjs <project> [--check-only] [--root <dir>] | --all");
+  }
 
-  // --check-only is a precheck mode for 04g-Governance Phase 2: silently
-  // probe whether any SKU-restriction policies apply for this project,
-  // exit 0 with no output when none do, and emit a one-line summary
-  // when they do. The agent gates the full (noisy) invocation on the
-  // presence of stdout content. See plan-optimiseGovernanceAgent.prompt.md
-  // Phase 6 — SKU RESTRICTION policies only (VM/VMSS quota policies are
-  // handled by the Step 4 Planner quota check, out of scope here).
-  const checkOnly = args.includes("--check-only");
-  const cliArgs = args.filter((a) => a !== "--check-only");
+  if (checkOnly) {
+    const findings = [];
+    for (const proj of projects) {
+      const governancePath = resolveContractPath(
+        path.join(root, "agent-output", proj),
+        "04-governance-constraints.json",
+      );
+      if (!fs.existsSync(governancePath)) continue;
+      const governance = readJson(governancePath);
+      const projection = deriveProjection(governance);
+      if (projection === null) continue;
+      findings.push({
+        project: proj,
+        allowedServices: Object.keys(projection.allowed_skus ?? {}).length,
+        deniedServices: Object.keys(projection.denied_skus ?? {}).length,
+        projection,
+      });
+    }
+    return { checkOnly: true, projects, findings, mutated: 0 };
+  }
+
+  let mutated = 0;
+  for (const proj of projects) {
+    mutated += processProject(proj, { root, quiet });
+  }
+  return { checkOnly: false, projects, findings: [], mutated };
+}
+
+function main(argv = process.argv.slice(2)) {
+  const checkOnly = argv.includes("--check-only");
+  const all = argv.includes("--all");
+  let root = ROOT;
+  const positionals = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root") root = path.resolve(argv[++i]);
+    else if (argv[i] !== "--check-only" && argv[i] !== "--all") positionals.push(argv[i]);
+  }
 
   if (!checkOnly) {
     console.log("\n🔧 SKU Allowlist Derivation\n");
   }
 
-  let projects;
-  if (cliArgs.includes("--all")) {
-    projects = globSync("agent-output/*/04-governance-constraints.json", {
-      cwd: ROOT,
-      nodir: true,
-    }).map((p) => p.split("/")[1]);
-  } else if (cliArgs[0]) {
-    projects = [cliArgs[0]];
-  } else {
-    console.error("Usage: node tools/scripts/derive-sku-allowlist.mjs <project> [--check-only] | --all");
-    process.exit(2);
+  let result;
+  try {
+    result = runDeriveSkuAllowlist({ project: positionals[0] ?? null, all, checkOnly, root });
+  } catch (err) {
+    console.error(err.message);
+    return 2;
   }
 
-  if (projects.length === 0) {
+  if (result.projects.length === 0) {
     if (!checkOnly) console.log("  ℹ️  No projects to process.");
-    process.exit(0);
+    return 0;
   }
 
   if (checkOnly) {
-    // Probe-only: walk projects, derive projection, emit a single
-    // summary line per project that has SKU-restriction policies.
-    // No banners, no per-project bookkeeping noise.
-    for (const project of projects) {
-      const governancePath = path.join(ROOT, "agent-output", project, "04-governance-constraints.json");
-      if (!fs.existsSync(governancePath)) continue;
-      const governance = readJson(governancePath);
-      const projection = deriveProjection(governance);
-      if (projection === null) continue;
-      const allowedCount = Object.keys(projection.allowed_skus ?? {}).length;
-      const deniedCount = Object.keys(projection.denied_skus ?? {}).length;
+    for (const f of result.findings) {
       console.log(
-        `sku-precheck ${project}: SKU restriction policies present (allowed services: ${allowedCount}, denied services: ${deniedCount})`,
+        `sku-precheck ${f.project}: SKU restriction policies present (allowed services: ${f.allowedServices}, denied services: ${f.deniedServices})`,
       );
     }
-    process.exit(0);
+    return 0;
   }
 
-  let mutated = 0;
-  for (const project of projects) {
-    mutated += processProject(project);
-  }
-  console.log(`\nDone. ${mutated} manifest(s) updated.`);
+  console.log(`\nDone. ${result.mutated} manifest(s) updated.`);
+  return 0;
 }
 
-main();
+if (isDirectCliInvocation("derive-sku-allowlist.mjs", import.meta.url)) {
+  process.exit(main());
+}

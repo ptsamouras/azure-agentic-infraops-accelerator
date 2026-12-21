@@ -26,6 +26,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
+import { isDirectCliInvocation } from "./_lib/cli-entry.mjs";
 
 function tryGit(cmd) {
   try {
@@ -51,7 +52,7 @@ function main() {
   const manifests = changedRaw
     .split("\n")
     .map((s) => s.trim())
-    .filter((p) => /^agent-output\/[^/]+\/sku-manifest\.json$/.test(p));
+    .filter((p) => /^agent-output\/[^/]+\/(?:contracts\/)?sku-manifest\.json$/.test(p));
 
   if (manifests.length === 0) {
     return;
@@ -83,4 +84,10 @@ function main() {
   }
 }
 
-main();
+if (isDirectCliInvocation("stamp-sku-manifest-commit.mjs", import.meta.url)) {
+  if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    console.log("Usage: node stamp-sku-manifest-commit.mjs");
+  } else {
+    main();
+  }
+}
