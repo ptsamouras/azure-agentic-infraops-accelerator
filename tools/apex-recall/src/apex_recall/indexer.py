@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS meta (
 _ARTIFACT_PATTERNS: list[tuple[str, str]] = [
     (r"00-session-state\.json$", "session-state"),
     (r"00-handoff\.md$", "handoff"),
+    (r"01-assessment-brief\.md$", "assessment-brief"),
+    (r"03-cost-management-report\.md$", "cost-management"),
+    (r"(assessment-evidence|03-cost-management)\.json$", "assessment-evidence"),
+    (r"03-des-diagram\.(py|png|svg|mmd)$", "diagram"),
     (r"01-requirements\.md$", "requirements"),
     (r"02-architecture.*\.md$", "architecture"),
     (r"03-des-.*\.md$", "design"),
@@ -120,7 +124,7 @@ def _parse_json_safe(text: str) -> dict | list | None:
     """Parse JSON text, returning None on failure."""
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except json.JSONDecodeError, ValueError:
         return None
 
 
@@ -140,6 +144,9 @@ def init_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+_SKIP_WALK_DIRS = frozenset({"pricing-evidence", "archive", "__pycache__", "node_modules"})
+
+
 def _walk_agent_output(agent_output_dir: Path) -> list[tuple[str, Path]]:
     """Walk agent-output/ and yield (project, file_path) pairs."""
     results = []
@@ -150,7 +157,12 @@ def _walk_agent_output(agent_output_dir: Path) -> list[tuple[str, Path]]:
         if not project_dir.is_dir() or project_dir.name.startswith("."):
             continue
         project = project_dir.name
-        for root, _dirs, files in os.walk(project_dir):
+        for root, dirs, files in os.walk(project_dir):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not d.startswith(".") and d not in _SKIP_WALK_DIRS and not d.endswith(".retail-evidence")
+            ]
             for fname in sorted(files):
                 fpath = Path(root) / fname
                 if fname.startswith("."):

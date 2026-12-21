@@ -29,34 +29,38 @@
  */
 
 import fs from "node:fs";
+import { isDirectCliInvocation } from "./_lib/cli-entry.mjs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveContractPath } from "./_lib/project-paths.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 // ── Argument parsing ────────────────────────────────────────────────────────
 
 function parseArgs(argv) {
-  const args = { project: null, in: null, out: null };
+  const args = { project: null, in: null, out: null, root: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--in") args.in = argv[++i];
     else if (a === "--out") args.out = argv[++i];
+    else if (a === "--root") args.root = argv[++i];
     else if (!a.startsWith("--") && !args.project) args.project = a;
   }
   return args;
 }
 
 function resolvePaths(args) {
-  if (args.in && args.out) return { inPath: path.resolve(args.in), outPath: path.resolve(args.out) };
+  const workspaceRoot = path.resolve(args.root || process.cwd());
+  if (args.in && args.out) return { inPath: path.resolve(workspaceRoot, args.in), outPath: path.resolve(workspaceRoot, args.out), workspaceRoot };
   if (!args.project) {
-    console.error("Usage: render-sku-manifest-md.mjs <project> | --in <json> --out <md>");
-    process.exit(1);
+    throw new Error("Usage: render-sku-manifest-md.mjs <project> [--root <dir>] | --in <json> --out <md>");
   }
-  const projDir = path.join(ROOT, "agent-output", args.project);
+  const projDir = path.join(workspaceRoot, "agent-output", args.project);
   return {
-    inPath: path.join(projDir, "sku-manifest.json"),
+    inPath: resolveContractPath(projDir, "sku-manifest.json"),
     outPath: path.join(projDir, "sku-manifest.md"),
+    workspaceRoot,
   };
 }
 
@@ -68,11 +72,11 @@ const CROSS = "❌";
 function fmtZonal(zonal) {
   if (zonal === true) return CHECK;
   if (zonal === false) return CROSS;
-  return "—";
+  return "Unknown";
 }
 
 function fmtCapacity(cap) {
-  if (!cap || typeof cap !== "object") return "—";
+  if (!cap || typeof cap !== "object") return "Unknown";
   const mode = cap.mode ?? "—";
   if (mode === "autoscale") {
     const min = cap.min ?? "—";
@@ -85,7 +89,7 @@ function fmtCapacity(cap) {
 }
 
 function fmtCommitment(c) {
-  if (!c || typeof c !== "object") return "`on-demand`";
+  if (!c || typeof c !== "object") return "Unknown";
   if (c.type === "on-demand") return "`on-demand`";
   if (c.term_years) return `\`${c.type}\` (\`${c.term_years}yr\`)`;
   return `\`${c.type}\``;
@@ -129,6 +133,8 @@ function renderHeader(json) {
     "",
     "- [Overview](#overview)",
     "- [Environments](#environments)",
+    ...((json.subscriptions ?? []).length ? ["- [Subscriptions](#subscriptions)"] : []),
+    ...((json.stamps ?? []).length ? ["- [Stamps](#stamps)"] : []),
     "- [Services](#services)",
     "- [Revision History](#revision-history)",
     "- [Open Substitutions](#open-substitutions)",
@@ -183,7 +189,45 @@ function renderEnvironments(json) {
   return lines;
 }
 
-function renderServiceRow(svc) {
+function renderSubscriptions(json) {
+  const subscriptions = [...(json.subscriptions ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  if (!subscriptions.length) return [];
+  return [
+    "## Subscriptions",
+    "",
+    "| `id` | Display name | Azure subscription GUID | Role |",
+    "| ---- | ------------ | ----------------------- | ---- |",
+    ...subscriptions.map(
+      (s) =>
+        `| \`${mdEscape(s.id)}\` | ${mdEscape(s.display_name)} | ${s.subscription_id ? `\`${mdEscape(s.subscription_id)}\`` : "—"} | ${mdEscape(s.role ?? "—")} |`,
+    ),
+    "",
+  ];
+}
+
+function renderStamps(json) {
+  const stamps = [...(json.stamps ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  if (!stamps.length) return [];
+  return [
+    "## Stamps",
+    "",
+    "> Each stamp deploys every service. Subscription inherits the service attribution when absent.",
+    "",
+    "| `id` | Label | Subscription | Environments | Regions | Service overrides | Notes |",
+    "| ---- | ----- | ------------ | ------------ | ------- | ----------------- | ----- |",
+    ...stamps.map((s) => {
+      const environments = (s.environments?.length ? s.environments : json.environments) ?? [];
+      const overrides = Object.entries(s.service_overrides ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([id, override]) => `\`${mdEscape(id)}\`: \`${mdEscape(JSON.stringify(override))}\``)
+        .join("; ");
+      return `| \`${mdEscape(s.id)}\` | ${mdEscape(s.label ?? "—")} | ${s.subscription ? `\`${mdEscape(s.subscription)}\`` : "Per service"} | ${fmtRegions(environments)} | ${fmtRegions(s.regions)} | ${overrides || "—"} | ${mdEscape(s.notes ?? "—")} |`;
+    }),
+    "",
+  ];
+}
+
+function renderServiceRow(svc, { showObserved, showSubscription }) {
   const id = `\`${svc.id}\``;
   const service = mdEscape(svc.service ?? "—");
   const size = `\`${mdEscape(svc.size ?? "—")}\``;
@@ -194,24 +238,35 @@ function renderServiceRow(svc) {
   const commitment = fmtCommitment(svc.commitment);
   const source = `\`${svc.source ?? "—"}\``;
   const rev = `\`${svc.last_modified_rev ?? "—"}\``;
-  return `| ${id} | ${service} | ${size} | ${capacity} | ${zonal} | ${regions} | ${sla} | ${commitment} | ${source} | ${rev} |`;
+  const observed = showObserved ? ` ${svc.observed_sku ? `\`${mdEscape(svc.observed_sku)}\`` : "—"} |` : "";
+  const subscription = showSubscription
+    ? ` ${svc.subscription ? `\`${mdEscape(svc.subscription)}\`` : "Per stamp / unspecified"} |`
+    : "";
+  return `| ${id} | ${service} | ${size} |${observed}${subscription} ${capacity} | ${zonal} | ${regions} | ${sla} | ${commitment} | ${source} | ${rev} |`;
 }
 
 function renderServices(json) {
   const services = [...(json.services ?? [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const showObserved = services.some((s) => s.observed_sku !== undefined);
+  const showSubscription =
+    (json.subscriptions ?? []).length > 0 ||
+    services.some((s) => s.subscription !== undefined) ||
+    (json.stamps ?? []).some((s) => s.subscription !== undefined);
   const lines = [
     "## Services",
     "",
     "> Rendered from `sku-manifest.json` `services[]`. Per-environment values",
     "> reflect `environment_overrides` on top of the base entry.",
     "",
-    "| `id` | Service | Size (base) | Capacity | Zonal | Regions | SLA target / achieved | Commitment | Source | Rev |",
-    "| ---- | ------- | ----------- | -------- | ----- | ------- | --------------------- | ---------- | ------ | --- |",
+    `| \`id\` | Service | Size (base) |${showObserved ? " Observed SKU |" : ""}${showSubscription ? " Subscription |" : ""} Capacity | Zonal | Regions | SLA target / achieved | Commitment | Source | Rev |`,
+    `| ---- | ------- | ----------- |${showObserved ? " ------------ |" : ""}${showSubscription ? " ------------ |" : ""} -------- | ----- | ------- | --------------------- | ---------- | ------ | --- |`,
   ];
   if (services.length === 0) {
-    lines.push("| _none_ | — | — | — | — | — | — | — | — | — |");
+    lines.push(
+      `| _none_ | — | — |${showObserved ? " — |" : ""}${showSubscription ? " — |" : ""} — | — | — | — | — | — | — |`,
+    );
   } else {
-    for (const svc of services) lines.push(renderServiceRow(svc));
+    for (const svc of services) lines.push(renderServiceRow(svc, { showObserved, showSubscription }));
   }
   lines.push("");
   return { lines, services };
@@ -302,12 +357,20 @@ function renderActualSkus(services) {
     "| ---- | --- | ------ | -------------- | ------------ | ----- |",
   ];
   for (const svc of withActual) {
-    const env = svc.actual_environment ?? "prod";
-    const region = svc.actual_region ?? (svc.regions ?? [])[0] ?? "—";
-    const planned = `\`${svc.size}\``;
-    const actual = `\`${svc.actual_sku}\``;
-    const drift = svc.actual_sku === svc.size ? `${CHECK} match` : `⚠️ drift`;
-    lines.push(`| \`${svc.id}\` | \`${env}\` | \`${region}\` | ${planned} | ${actual} | ${drift} |`);
+    if (typeof svc.actual_sku !== "object" || Array.isArray(svc.actual_sku)) {
+      throw new Error(`services[${svc.id}].actual_sku must be an environment → region → SKU map (see schema)`);
+    }
+    for (const env of Object.keys(svc.actual_sku).sort()) {
+      const byRegion = svc.actual_sku[env] ?? {};
+      const plannedSize = svc.environment_overrides?.[env]?.size ?? svc.size;
+      for (const region of Object.keys(byRegion).sort()) {
+        const actualSku = byRegion[region];
+        const drift = actualSku === plannedSize ? `${CHECK} match` : `⚠️ drift`;
+        lines.push(
+          `| \`${svc.id}\` | \`${env}\` | \`${region}\` | \`${mdEscape(plannedSize)}\` | \`${mdEscape(actualSku)}\` | ${drift} |`,
+        );
+      }
+    }
   }
   lines.push("");
   return lines;
@@ -382,7 +445,7 @@ function renderFooter() {
 
 // ── Self-validation ─────────────────────────────────────────────────────────
 
-function selfValidate(json, rendered) {
+export function selfValidate(json, rendered) {
   // Re-parse "Current revision" cell from rendered markdown
   const m = rendered.match(/\|\s*Current revision\s*\|\s*`(\d+)`/);
   if (!m) throw new Error("Self-check failed: rendered MD missing 'Current revision' cell");
@@ -403,6 +466,8 @@ export function renderManifest(json) {
     ...renderHeader(json),
     ...renderOverview(json),
     ...renderEnvironments(json),
+    ...renderSubscriptions(json),
+    ...renderStamps(json),
     ...serviceLines,
     ...renderOverrides(sorted),
     ...renderRequires(sorted),
@@ -418,48 +483,58 @@ export function renderManifest(json) {
   return text;
 }
 
-function main() {
-  const args = parseArgs(process.argv.slice(2));
-  const { inPath, outPath } = resolvePaths(args);
+export function renderSkuManifestFile({ project = null, inPath: rawIn = null, outPath: rawOut = null, root = process.cwd() } = {}) {
+  const { inPath, outPath, workspaceRoot } = resolvePaths({ project, in: rawIn, out: rawOut, root });
 
   if (!fs.existsSync(inPath)) {
-    console.error(`[render-sku-manifest-md] JSON not found: ${inPath}`);
-    process.exit(1);
+    throw new Error(`[render-sku-manifest-md] JSON not found: ${inPath}`);
   }
 
   let json;
   try {
     json = JSON.parse(fs.readFileSync(inPath, "utf-8"));
   } catch (err) {
-    console.error(`[render-sku-manifest-md] Failed to parse JSON: ${err.message}`);
-    process.exit(1);
+    throw new Error(`[render-sku-manifest-md] Failed to parse JSON: ${err.message}`);
   }
 
-  let rendered;
-  try {
-    rendered = renderManifest(json);
-    selfValidate(json, rendered);
-  } catch (err) {
-    console.error(`[render-sku-manifest-md] ${err.message}`);
-    process.exit(1);
-  }
+  const rendered = renderManifest(json);
+  selfValidate(json, rendered);
 
   // Idempotency check — if existing MD matches byte-for-byte, skip write
   if (fs.existsSync(outPath)) {
     const existing = fs.readFileSync(outPath, "utf-8");
     if (existing === rendered) {
-      console.log(`[render-sku-manifest-md] ${path.relative(ROOT, outPath)} already up-to-date`);
-      return 0;
+      return { written: false, outPath, relativeOutPath: path.relative(workspaceRoot, outPath), revision: json.current_revision, rendered };
     }
   }
 
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, rendered, "utf-8");
-  console.log(`[render-sku-manifest-md] Wrote ${path.relative(ROOT, outPath)} (rev ${json.current_revision})`);
-  return 0;
+  return { written: true, outPath, relativeOutPath: path.relative(workspaceRoot, outPath), revision: json.current_revision, rendered };
 }
 
-const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function main(argv = process.argv.slice(2)) {
+  try {
+    const args = parseArgs(argv);
+    const result = renderSkuManifestFile({
+      project: args.project,
+      inPath: args.in,
+      outPath: args.out,
+      root: args.root || ROOT,
+    });
+    if (!result.written) {
+      console.log(`[render-sku-manifest-md] ${result.relativeOutPath} already up-to-date`);
+    } else {
+      console.log(`[render-sku-manifest-md] Wrote ${result.relativeOutPath} (rev ${result.revision})`);
+    }
+    return 0;
+  } catch (err) {
+    console.error(err.message);
+    return 1;
+  }
+}
+
+const isCli = isDirectCliInvocation("render-sku-manifest-md.mjs", import.meta.url);
 if (isCli) {
   process.exit(main());
 }

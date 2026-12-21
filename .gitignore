@@ -5,9 +5,6 @@
 .azure/
 local.settings.json
 
-# Copilot session logs
-Copilot-Processing.md
-
 # Bicep
 *.bin
 
@@ -21,8 +18,9 @@ Copilot-Processing.md
 !.vscode/settings.json
 
 # Root .mcp.json is deprecated — Azure MCP is provided by the
-# @azure/mcp npm package launched via npx (see .vscode/mcp.json).
-# Use .vscode/mcp.json for MCP server configuration.
+# ms-azuretools.vscode-azure-mcp-server extension (see devcontainer.json
+# customizations.vscode.extensions). Use .vscode/mcp.json for the
+# remaining MCP server configuration (GitHub and managed ARM MCP).
 *.code-workspace
 
 # OS
@@ -33,13 +31,11 @@ desktop.ini
 # Logs
 *.log
 logs/
-# Astro docs review audit trail is committable
-!logs/copilot/docs-review/
 
 # Root decision snapshots are generated artifacts, not source files.
 decisions*.json
 
-# Stray `apex-recall show --json` redirects captured at repo root.
+# Stray session-output redirects captured at repo root.
 # Same anti-pattern as decisions*.json above — these are operator-debug
 # snapshots, never source. If you need to keep one, put it under tmp/
 # or agent-output/{project}/.
@@ -68,14 +64,17 @@ bin/
 obj/
 dist/
 build/
+!plugins/*/server/dist/
+!plugins/*/server/dist/**
 
-# Node (if any demos use it)
+# Node
 node_modules/
 .pnpm-store/
 
-# Python (if any scripts)
+# Python
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 venv/
 .pytest_cache/
@@ -90,23 +89,12 @@ TODO.md
 Copilot-Processing.md
 scratch/
 
-# Extracted sample apps (use .zip files instead to avoid Dependabot alerts)
-scenarios/S06-sbom-generator/sample-app/
 freshness-report.json
 
-# Baseline snapshots (local working data for context optimizer).
-# Use a contents-only ignore (rather than the directory itself) so
-# that single committed deliverables can be re-included with `!`.
-agent-output/_baselines/*
+# Generated development-instance evidence is not product source.
+.apex/
+agent-output/
 
-# Draw.io quality bench runs (working data; commit only the canonical
-# baseline at tools/tests/drawio-baseline/regen-baseline.json)
-agent-output/_bench/
-
-# Astro Starlight (site/ is source code; only ignore build artifacts)
-site/dist/
-site/node_modules/
-site/.astro/
 
 # Terraform
 *.tfstate
