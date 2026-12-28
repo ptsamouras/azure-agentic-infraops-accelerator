@@ -1,5 +1,5 @@
 # Auto normalize line endings for all text files
-* text=auto
+* text=auto eol=lf
 
 # Explicitly declare text files to always use LF
 *.md text eol=lf
@@ -50,17 +50,15 @@
 *.so binary
 *.dylib binary
 
-# Draw.io diagram files
-*.drawio text eol=lf
-assets/drawio-libraries/**/*.xml binary
+# Preserve captured and review-bound artifact hashes through staging and checkout.
+agent-output/** -text
 
 # GitHub specific files
 .gitattributes text eol=lf
 .gitignore text eol=lf
-.editorconfig text eol=lf
 
-# Copilot instructions (file-type specific guidance)
-.github/instructions/*.instructions.md linguist-documentation
+# Managed consumer instructions (file-type specific guidance)
+customizations/.github/instructions/*.instructions.md linguist-documentation
 docs/**/*.md linguist-documentation
 
 # Docker files
@@ -77,5 +75,5 @@ azure-pipelines*.yml text eol=lf
 .github/**/*.tar binary
 .github/**/*.zip binary
 
-# Git hooks (husky)
-.husky/* text eol=lf
+# Plugin bundles and launchers must retain LF across all development hosts.
+plugins/**/server/dist/** text eol=lf
